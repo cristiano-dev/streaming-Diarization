@@ -69,7 +69,8 @@ class Diarizer:
         self.error = bind("asr_last_error", c.c_char_p)
         create = bind("diar_create", c.c_int, c.POINTER(Config), c.POINTER(handle))
         self.destroy = bind("diar_destroy", None, handle)
-        opening = bind("diar_stream_open", c.c_int, handle, c.POINTER(handle))
+        self.open_stream = bind("diar_stream_open", c.c_int, handle, c.POINTER(handle))
+        self.finish = bind("diar_stream_finish", c.c_int, handle)
         self.close_stream = bind("diar_stream_close", None, handle)
         self.push = bind("diar_stream_push_f32", c.c_int, handle, fp, c.c_size_t, c.c_int)
         self.count = bind("diar_frame_count", c.c_int64, handle)
@@ -81,7 +82,7 @@ class Diarizer:
         try:
             self.n = bind("diar_num_speakers", c.c_int, handle)(self.model)
             self.dt = bind("diar_seconds_per_frame", c.c_double, handle)(self.model)
-            self.check(opening(self.model, c.byref(self.stream)))
+            self.check(self.open_stream(self.model, c.byref(self.stream)))
         except Exception:
             self.destroy(self.model)
             raise
@@ -95,6 +96,9 @@ class Diarizer:
     def advance(self, data):
         audio = (c.c_float * (len(data) // 4)).from_buffer_copy(data)
         self.check(self.push(self.stream, audio, len(audio), 16000))
+        return self.read_frames()
+
+    def read_frames(self):
         end = self.count(self.stream)
         if end == self.cursor:
             return None
@@ -107,21 +111,36 @@ class Diarizer:
         self.cursor = end
         return end * self.dt, result
 
+    def renew_stream(self):
+        fresh = c.c_void_p()
+        self.check(self.open_stream(self.model, c.byref(fresh)))
+        self.close_stream(self.stream)
+        self.stream = fresh
+        self.cursor = 0
+
     def close(self):
         self.close_stream(self.stream)
         self.destroy(self.model)
 
 
-def capture(model, gpu, source, events, stop):
+def capture(model, gpu, source, events, stop, reset):
     engine = None
     try:
         engine = Diarizer(model, gpu)
-        events.put(("ready", (engine.n, engine.dt)))
         cmd = ["parec", "--raw", "--format=float32le", "--rate=16000", "--channels=1",
                "--latency-msec=100", "--device", source]
         with subprocess.Popen(cmd, stdout=subprocess.PIPE) as recorder:
             try:
+                events.put(("ready", (engine.n, engine.dt)))
                 while not stop.is_set():
+                    if reset.is_set():
+                        engine.check(engine.finish(engine.stream))
+                        tail = engine.read_frames()
+                        if tail:
+                            events.put(("frames", tail))
+                        engine.renew_stream()
+                        reset.clear()
+                        events.put(("reset", None))
                     if not select.select([recorder.stdout], [], [], 0.15)[0]:
                         continue
                     data = os.read(recorder.stdout.fileno(), 6400)
@@ -154,6 +173,8 @@ class Panel:
         self.pause = tk.IntVar(value=300)
         self.window = tk.IntVar(value=30)
         self.only_seen = tk.BooleanVar()
+        self.auto_reset = tk.BooleanVar(value=False)
+        self.session = 0
         self.dialog = None
         self.status = "Carregando modelo…"
         root.title("Diarização ao vivo")
@@ -185,6 +206,10 @@ class Panel:
         ttk.Button(controls, text="Avançado…", command=self.advanced).grid(row=1, column=3)
         ttk.Checkbutton(controls, text="Mostrar apenas quem já falou", variable=self.only_seen,
                         command=self.draw).grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.reset_button = ttk.Button(controls, text="Reiniciar locutores", command=self.request_reset)
+        self.reset_button.grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Checkbutton(controls, text="Reset automático no 8º locutor", variable=self.auto_reset,
+                        command=self.check_auto_reset).grid(row=3, column=1, columnspan=3, sticky="w")
         self.canvas = tk.Canvas(root, bg=BG, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _: self.draw())
@@ -268,7 +293,20 @@ class Panel:
             return
         self.restart_session()
 
+    def request_reset(self):
+        if self.pending or self.reset_button.instate(["disabled"]):
+            return
+        self.reset_button.state(["disabled"])
+        self.reset.set()
+        self.status = "Reiniciando locutores…"
+        self.draw()
+
+    def check_auto_reset(self):
+        if self.auto_reset.get() and sum(s.seen for s in self.speakers) >= 8:
+            self.request_reset()
+
     def restart_session(self):
+        self.reset_button.state(["disabled"])
         self.stop.set()
         self.pending = True
         self.status = "Reiniciando sessão…"
@@ -277,6 +315,11 @@ class Panel:
     def start_capture(self):
         self.pending = False
         self.source = self.selector.get()
+        self.reset = threading.Event()
+        self.reset_button.state(["disabled"])
+        self.boundaries = deque()
+        self.previous_runs = [deque() for _ in range(self.n)]
+        self.session_start = 0
         self.stop = threading.Event()
         self.events = queue.SimpleQueue()
         self.elapsed = 0
@@ -284,7 +327,7 @@ class Panel:
         self.status = "Carregando modelo…"
         self.worker = threading.Thread(target=capture, daemon=True,
                                        args=(self.args.model, self.args.gpu, self.source,
-                                             self.events, self.stop))
+                                             self.events, self.stop, self.reset))
         self.worker.start()
         self.draw()
 
@@ -299,14 +342,31 @@ class Panel:
         while not self.pending and not self.events.empty():
             kind, value = self.events.get()
             changed = True
-            if kind == "ready":
-                self.n, self.dt = value
+            if kind in ("ready", "reset"):
+                if kind == "ready":
+                    self.n, self.dt = value
+                    self.previous_runs = [deque() for _ in range(self.n)]
+                else:
+                    for runs, speaker in zip(self.previous_runs, self.speakers):
+                        runs.extend(speaker.runs)
+                    self.session_start = self.elapsed
+                    self.boundaries.append((self.elapsed, self.session + 1))
+                self.session += 1
+                self.reset_button.state(["!disabled"])
                 self.speakers = [Speaker() for _ in range(self.n)]
                 self.status = "Aguardando áudio"
             elif kind == "error":
+                self.reset_button.state(["disabled"])
                 self.status = value
             else:
-                self.elapsed, values = value
+                relative_end, values = value
+                self.elapsed = self.session_start + relative_end
+                cutoff = self.elapsed - WINDOWS[-1]
+                while self.boundaries and self.boundaries[0][0] < cutoff:
+                    self.boundaries.popleft()
+                for runs in self.previous_runs:
+                    while runs and runs[0][1] < cutoff:
+                        runs.popleft()
                 total = len(values) // self.n
                 limits = (self.onset.get()/100, self.offset.get()/100,
                           self.speech.get()/1000, self.pause.get()/1000)
@@ -314,7 +374,9 @@ class Panel:
                     t = self.elapsed - (total - frame) * self.dt
                     for i, speaker in enumerate(self.speakers):
                         speaker.update(values[frame*self.n+i], t, t+self.dt, *limits)
-                self.status = "Ao vivo"
+                if not self.reset_button.instate(["disabled"]):
+                    self.status = "Ao vivo"
+                    self.check_auto_reset()
         if changed:
             self.draw()
         self.root.after(75, self.refresh)
@@ -327,7 +389,8 @@ class Panel:
             cv.create_text(x, y, text=text, fill=color, anchor=anchor,
                            font=("DejaVu Sans", size, "bold" if bold else "normal"))
         label(22, 35, "ATIVIDADE DOS LOCUTORES", "#eef4ef", 12, True)
-        label(w-22, 35, f"{self.elapsed:.1f} s", anchor="e")
+        session = f"Sessão {self.session}   ·   " if self.session else ""
+        label(w-22, 35, f"{session}{self.elapsed:.1f} s", anchor="e")
         cv.create_line(0, 68, w, 68, fill=EDGE)
         gap = 10
         width = (w - 44 - gap) / 2
@@ -356,12 +419,14 @@ class Panel:
             marker = position(threshold/100)
             cv.create_line(marker, y+44, marker, y+51, fill=MUTED)
         top = 99 + ((len(visible)+1)//2)*62
-        span = min(31, (h-top-58)/max(1, len(visible)))
         window = self.window.get()
         start = max(0, self.elapsed-window)
         left, right = 62, w-23
-        for row, i in enumerate(visible):
-            runs = self.speakers[i].runs
+        timeline = sorted(set(visible).union(
+            i for i, runs in enumerate(self.previous_runs) if runs and runs[-1][1] > start))
+        span = min(31, (h-top-58)/max(1, len(timeline)))
+        for row, i in enumerate(timeline):
+            runs = (*self.previous_runs[i], *self.speakers[i].runs)
             y = top + row*span
             color = COLORS[i % len(COLORS)]
             label(22, y, f"S{i+1}", color, 11, True)
@@ -372,8 +437,13 @@ class Panel:
                 x1 = left+(max(a,start)-start)/window*(right-left)
                 x2 = left+(b-start)/window*(right-left)
                 cv.create_line(x1, y, max(x1+1,x2), y, fill=color, width=8, capstyle="round")
-        label(left, top+len(visible)*span+12, f"{start:.0f} s", size=8)
-        label(right, top+len(visible)*span+12, f"{start+window:.0f} s", size=8, anchor="e")
+        for boundary, number in self.boundaries:
+            if boundary >= start:
+                x = left+(boundary-start)/window*(right-left)
+                cv.create_line(x, top-8, x, top+len(timeline)*span, dash=(2, 3), fill=MUTED)
+                label(x, top-12, f"#{number}", size=8, anchor="e")
+        label(left, top+len(timeline)*span+12, f"{start:.0f} s", size=8)
+        label(right, top+len(timeline)*span+12, f"{start+window:.0f} s", size=8, anchor="e")
         cv.create_text(22, h-20, anchor="w", width=w-44, fill=MUTED,
                        text=self.status + "  ·  " + self.source, font=("DejaVu Sans", 9))
 
