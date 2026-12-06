@@ -6,9 +6,11 @@ import os
 from collections import deque
 from pathlib import Path
 import queue
+import select
 import subprocess
 import threading
 import tkinter as tk
+from tkinter import ttk
 
 ROOT = Path.home() / ".local/share/nemo-speech"
 MODEL = Path.home() / "Downloads/videos/Nemotron-3-Diarization.q8_0.gguf"
@@ -79,19 +81,21 @@ class Diarizer:
         self.destroy(self.model)
 
 
-def capture(args, events, stop):
+def capture(model, gpu, source, events, stop):
     engine = None
     try:
-        engine = Diarizer(args.model, args.gpu)
+        engine = Diarizer(model, gpu)
         events.put(("ready", (engine.n, engine.dt)))
         cmd = ["parec", "--raw", "--format=float32le", "--rate=16000", "--channels=1",
-               "--latency-msec=100", "--device", args.source]
+               "--latency-msec=100", "--device", source]
         with subprocess.Popen(cmd, stdout=subprocess.PIPE) as recorder:
             try:
                 while not stop.is_set():
-                    data = recorder.stdout.read(6400)
+                    if not select.select([recorder.stdout], [], [], 0.15)[0]:
+                        continue
+                    data = os.read(recorder.stdout.fileno(), 6400)
                     if not data:
-                        raise RuntimeError("Captura interrompida. Verifique a fonte " + args.source)
+                        raise RuntimeError("Captura interrompida. Verifique a fonte " + source)
                     update = engine.advance(data)
                     if update:
                         events.put(("frames", update))
@@ -115,23 +119,67 @@ class Panel:
         self.active = [False] * self.n
         self.status = "Carregando modelo…"
         root.title("Diarização ao vivo")
-        root.geometry("552x640")
-        root.minsize(440, 590)
+        root.geometry("552x690")
+        root.minsize(440, 640)
+        bar = tk.Frame(root, bg=BG)
+        bar.pack(fill="x", padx=0)
+        tk.Label(bar, text="Fonte de áudio", bg=BG, fg=MUTED).pack(side="left", padx=(22, 10))
+        self.selector = ttk.Combobox(bar, state="readonly", postcommand=self.list_sources)
+        self.selector.pack(side="left", fill="x", expand=True, padx=(0, 22), pady=10)
+        self.selector.set(args.source)
+        self.selector.bind("<<ComboboxSelected>>", self.select_source)
+        self.source = args.source
+        self.pending = False
         self.canvas = tk.Canvas(root, bg=BG, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _: self.draw())
         root.protocol("WM_DELETE_WINDOW", self.close)
-        self.worker = threading.Thread(target=capture, args=(args, self.events, self.stop), daemon=True)
-        self.worker.start()
+        self.start_capture()
         self.refresh()
+
+    def list_sources(self):
+        try:
+            result = subprocess.run(["pactl", "list", "short", "sources"], text=True,
+                                    capture_output=True, check=True, timeout=2)
+            self.selector["values"] = [line.split("\t")[1] for line in result.stdout.splitlines()
+                                       if "\t" in line]
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.selector["values"] = ()
+            self.status = f"Falha ao listar fontes: {exc}"
+            self.draw()
+
+    def select_source(self, _event):
+        if self.selector.get() == self.source and self.worker.is_alive() and not self.pending:
+            return
+        self.stop.set()
+        self.pending = True
+        self.status = "Trocando fonte…"
+        self.draw()
+
+    def start_capture(self):
+        self.pending = False
+        self.source = self.selector.get()
+        self.stop = threading.Event()
+        self.events = queue.SimpleQueue()
+        self.elapsed = 0
+        self.active = [False] * self.n
+        self.history = [deque() for _ in self.active]
+        self.status = "Carregando modelo…"
+        self.worker = threading.Thread(target=capture, daemon=True,
+                                       args=(self.args.model, self.args.gpu, self.source,
+                                             self.events, self.stop))
+        self.worker.start()
+        self.draw()
 
     def close(self):
         self.stop.set()
         self.root.destroy()
 
     def refresh(self):
+        if self.pending and not self.worker.is_alive():
+            self.start_capture()
         changed = False
-        while not self.events.empty():
+        while not self.pending and not self.events.empty():
             kind, value = self.events.get()
             changed = True
             if kind == "ready":
@@ -199,7 +247,7 @@ class Panel:
         label(left, top+self.n*span, f"{start:.0f} s", size=8)
         label(right, top+self.n*span, f"{start+WINDOW:.0f} s", size=8, anchor="e")
         cv.create_text(22, h-20, anchor="w", width=w-44, fill=MUTED,
-                       text=self.status + "  ·  " + self.args.source, font=("DejaVu Sans", 9))
+                       text=self.status + "  ·  " + self.source, font=("DejaVu Sans", 9))
 
 
 if __name__ == "__main__":
