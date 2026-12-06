@@ -10,14 +10,45 @@ import select
 import subprocess
 import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import filedialog, ttk
 
 ROOT = Path.home() / ".local/share/nemo-speech"
 MODEL = Path.home() / "Downloads/videos/Nemotron-3-Diarization.q8_0.gguf"
 COLORS = ("#91db26", "#39b9ec", "#cb55ec", "#f1b348", "#f14d80",
           "#38c9a0", "#a293f8", "#d2dc74")
 BG, TILE, EDGE, MUTED = "#101411", "#161c18", "#2a332c", "#93a397"
-WINDOW = 30
+WINDOWS = (15, 30, 60, 120)
+SENSITIVITY = {"Alta": (40, 30), "Equilibrada": (55, 45), "Baixa": (70, 60)}
+
+
+class Speaker:
+    def __init__(self):
+        self.prob = 0.0
+        self.active = self.seen = False
+        self.pending_since = None
+        self.runs = deque()
+
+    def update(self, prob, start, end, onset, offset, speech, pause):
+        self.prob = prob
+        threshold = offset if self.active else onset
+        above = prob >= threshold
+        if above == self.active:
+            self.pending_since = None
+            if self.active:
+                self.runs[-1][1] = end
+        else:
+            if self.pending_since is None:
+                self.pending_since = start
+            delay = pause if self.active else speech
+            if end - self.pending_since + 1e-7 >= delay:
+                if above:
+                    self.runs.append([self.pending_since, end])
+                    self.seen = True
+                self.active = above
+                self.pending_since = None
+        while self.runs and self.runs[0][1] < end - WINDOWS[-1]:
+            self.runs.popleft()
+
 
 
 class Config(c.Structure):
@@ -115,12 +146,19 @@ class Panel:
         self.events = queue.SimpleQueue()
         self.stop = threading.Event()
         self.n, self.elapsed = 8, 0
-        self.history = [deque() for _ in range(self.n)]
-        self.active = [False] * self.n
+        self.speakers = []
+        self.sensitivity = tk.StringVar(value="Equilibrada")
+        self.onset = tk.IntVar(value=55)
+        self.offset = tk.IntVar(value=45)
+        self.speech = tk.IntVar(value=150)
+        self.pause = tk.IntVar(value=300)
+        self.window = tk.IntVar(value=30)
+        self.only_seen = tk.BooleanVar()
+        self.dialog = None
         self.status = "Carregando modelo…"
         root.title("Diarização ao vivo")
-        root.geometry("552x690")
-        root.minsize(440, 640)
+        root.geometry("630x760")
+        root.minsize(560, 660)
         bar = tk.Frame(root, bg=BG)
         bar.pack(fill="x", padx=0)
         tk.Label(bar, text="Fonte de áudio", bg=BG, fg=MUTED).pack(side="left", padx=(22, 10))
@@ -130,12 +168,89 @@ class Panel:
         self.selector.bind("<<ComboboxSelected>>", self.select_source)
         self.source = args.source
         self.pending = False
+        controls = ttk.Frame(root, padding=(16, 6))
+        controls.pack(fill="x")
+        ttk.Label(controls, text="Sensibilidade").grid(row=0, column=0, sticky="w")
+        preset = ttk.Combobox(controls, width=13, textvariable=self.sensitivity,
+                              state="readonly", values=list(SENSITIVITY))
+        preset.grid(row=1, column=0, padx=(0, 14))
+        preset.bind("<<ComboboxSelected>>", self.apply_preset)
+        ttk.Label(controls, text="Pausa mínima (ms)").grid(row=0, column=1)
+        self.slider(controls, self.pause, 0, 1000, 25).grid(row=1, column=1)
+        ttk.Label(controls, text="Histórico (s)").grid(row=0, column=2)
+        history = ttk.Combobox(controls, width=5, textvariable=self.window,
+                               values=WINDOWS, state="readonly")
+        history.grid(row=1, column=2, padx=14)
+        history.bind("<<ComboboxSelected>>", lambda _: self.draw())
+        ttk.Button(controls, text="Avançado…", command=self.advanced).grid(row=1, column=3)
+        ttk.Checkbutton(controls, text="Mostrar apenas quem já falou", variable=self.only_seen,
+                        command=self.draw).grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
         self.canvas = tk.Canvas(root, bg=BG, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _: self.draw())
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.start_capture()
         self.refresh()
+
+    @staticmethod
+    def slider(parent, variable, low, high, step, command=None):
+        return tk.Scale(parent, orient="horizontal", from_=low, to=high, resolution=step,
+                        length=145, variable=variable, command=command, highlightthickness=0)
+
+    def apply_preset(self, _event):
+        onset, offset = SENSITIVITY[self.sensitivity.get()]
+        self.onset.set(onset)
+        self.offset.set(offset)
+        self.draw()
+
+    def threshold_changed(self, which):
+        if self.offset.get() >= self.onset.get():
+            if which == "onset":
+                self.offset.set(self.onset.get() - 1)
+            else:
+                self.onset.set(self.offset.get() + 1)
+        pair = (self.onset.get(), self.offset.get())
+        self.sensitivity.set(next((name for name, limits in SENSITIVITY.items()
+                                   if limits == pair), "Personalizada"))
+        self.draw()
+
+    def advanced(self):
+        if self.dialog is not None and self.dialog.winfo_exists():
+            self.dialog.lift()
+            return
+        self.dialog = tk.Toplevel(self.root)
+        self.dialog.title("Ajustes avançados")
+        self.dialog.transient(self.root)
+        box = ttk.Frame(self.dialog, padding=16)
+        box.pack(fill="both", expand=True)
+        for row, (label, variable, low, high, step, callback) in enumerate((
+            ("Limiar de início (%)", self.onset, 2, 100, 1, lambda _: self.threshold_changed("onset")),
+            ("Limiar de término (%)", self.offset, 1, 99, 1, lambda _: self.threshold_changed("offset")),
+            ("Fala mínima (ms)", self.speech, 0, 1000, 25, None),
+        )):
+            ttk.Label(box, text=label).grid(row=row, column=0, sticky="w")
+            self.slider(box, variable, low, high, step, callback).grid(row=row, column=1)
+        ttk.Separator(box).grid(row=3, columnspan=2, sticky="ew", pady=10)
+        path = tk.StringVar(value=str(self.args.model))
+        def browse():
+            selected = filedialog.askopenfilename(parent=self.dialog, title="Modelo de diarização",
+                                                  filetypes=[("Modelo GGUF", "*.gguf")])
+            if selected:
+                path.set(selected)
+        ttk.Button(box, text="Selecionar GGUF…", command=browse).grid(row=4, column=0, sticky="w")
+        ttk.Label(box, textvariable=path, wraplength=240).grid(row=4, column=1)
+        gpu_label = f"GPU {max(0, self.args.gpu)}"
+        device = ttk.Combobox(box, state="readonly", values=("CPU", gpu_label), width=12)
+        device.set("CPU" if self.args.gpu < 0 else gpu_label)
+        ttk.Label(box, text="Processamento").grid(row=5, column=0, sticky="w")
+        device.grid(row=5, column=1, pady=8)
+        def restart():
+            self.args.model = Path(path.get())
+            self.args.gpu = -1 if device.get() == "CPU" else int(gpu_label.split()[1])
+            self.restart_session()
+            self.dialog.destroy()
+        ttk.Button(box, text="Aplicar modelo e reiniciar sessão", command=restart).grid(
+            row=6, columnspan=2, sticky="ew")
 
     def list_sources(self):
         try:
@@ -151,9 +266,12 @@ class Panel:
     def select_source(self, _event):
         if self.selector.get() == self.source and self.worker.is_alive() and not self.pending:
             return
+        self.restart_session()
+
+    def restart_session(self):
         self.stop.set()
         self.pending = True
-        self.status = "Trocando fonte…"
+        self.status = "Reiniciando sessão…"
         self.draw()
 
     def start_capture(self):
@@ -162,8 +280,7 @@ class Panel:
         self.stop = threading.Event()
         self.events = queue.SimpleQueue()
         self.elapsed = 0
-        self.active = [False] * self.n
-        self.history = [deque() for _ in self.active]
+        self.speakers = [Speaker() for _ in range(self.n)]
         self.status = "Carregando modelo…"
         self.worker = threading.Thread(target=capture, daemon=True,
                                        args=(self.args.model, self.args.gpu, self.source,
@@ -184,26 +301,19 @@ class Panel:
             changed = True
             if kind == "ready":
                 self.n, self.dt = value
-                self.active = [False] * self.n
-                self.history = [deque() for _ in self.active]
+                self.speakers = [Speaker() for _ in range(self.n)]
                 self.status = "Aguardando áudio"
             elif kind == "error":
                 self.status = value
             else:
                 self.elapsed, values = value
                 total = len(values) // self.n
+                limits = (self.onset.get()/100, self.offset.get()/100,
+                          self.speech.get()/1000, self.pause.get()/1000)
                 for frame in range(total):
                     t = self.elapsed - (total - frame) * self.dt
-                    for i, intervals in enumerate(self.history):
-                        prob = values[frame * self.n + i]
-                        on = prob >= (0.45 if self.active[i] else 0.55)
-                        if on and self.active[i]:
-                            intervals[-1][1] = t + self.dt
-                        elif on:
-                            intervals.append([t, t + self.dt])
-                        self.active[i] = on
-                        while intervals and intervals[0][1] < self.elapsed - WINDOW:
-                            intervals.popleft()
+                    for i, speaker in enumerate(self.speakers):
+                        speaker.update(values[frame*self.n+i], t, t+self.dt, *limits)
                 self.status = "Ao vivo"
         if changed:
             self.draw()
@@ -221,31 +331,49 @@ class Panel:
         cv.create_line(0, 68, w, 68, fill=EDGE)
         gap = 10
         width = (w - 44 - gap) / 2
-        for i in range(self.n):
-            x = 22 + (i % 2) * (width + gap)
-            y = 84 + (i // 2) * 62
+        visible = [i for i, speaker in enumerate(self.speakers)
+                   if speaker.seen or not self.only_seen.get()]
+        if not visible:
+            label(22, 88, "Aguardando o primeiro locutor…")
+        for row, i in enumerate(visible):
+            speaker = self.speakers[i]
+            x = 22 + (row % 2) * (width + gap)
+            y = 84 + (row // 2) * 62
             color = COLORS[i % len(COLORS)]
-            active = self.active[i]
+            active = speaker.active
             cv.create_rectangle(x, y, x+width, y+52, outline=color if active else EDGE,
                                 fill="#222a23" if active else TILE, width=2 if active else 1)
             cv.create_oval(x+13, y+21, x+23, y+31, fill=color, outline="")
             label(x+34, y+18, f"Locutor {i+1}", "#f4f6f2" if active else "#bdc8c0", 11, True)
             label(x+34, y+37, "Falando" if active else "Inativo", color if active else MUTED, 9)
-        top = 99 + ((self.n+1)//2)*62
-        span = min(31, (h-top-58)/self.n)
-        start = max(0, self.elapsed-WINDOW)
+            label(x+width-12, y+23, f"{speaker.prob:.0%}", MUTED, 10, anchor="e")
+            meter_left, meter_right = x+12, x+width-12
+            def position(probability):
+                return meter_left + probability * (meter_right-meter_left)
+            cv.create_line(meter_left, y+48, meter_right, y+48, fill=EDGE, width=3)
+            cv.create_line(meter_left, y+48, position(speaker.prob), y+48, fill=color, width=3)
+            threshold = self.offset.get() if active else self.onset.get()
+            marker = position(threshold/100)
+            cv.create_line(marker, y+44, marker, y+51, fill=MUTED)
+        top = 99 + ((len(visible)+1)//2)*62
+        span = min(31, (h-top-58)/max(1, len(visible)))
+        window = self.window.get()
+        start = max(0, self.elapsed-window)
         left, right = 62, w-23
-        for i, runs in enumerate(self.history):
-            y = top + i*span
+        for row, i in enumerate(visible):
+            runs = self.speakers[i].runs
+            y = top + row*span
             color = COLORS[i % len(COLORS)]
             label(22, y, f"S{i+1}", color, 11, True)
             cv.create_line(left, y, right, y, fill="#232c26", width=9, capstyle="round")
             for a, b in runs:
-                x1 = left+(max(a,start)-start)/WINDOW*(right-left)
-                x2 = left+(b-start)/WINDOW*(right-left)
+                if b <= start:
+                    continue
+                x1 = left+(max(a,start)-start)/window*(right-left)
+                x2 = left+(b-start)/window*(right-left)
                 cv.create_line(x1, y, max(x1+1,x2), y, fill=color, width=8, capstyle="round")
-        label(left, top+self.n*span, f"{start:.0f} s", size=8)
-        label(right, top+self.n*span, f"{start+WINDOW:.0f} s", size=8, anchor="e")
+        label(left, top+len(visible)*span+12, f"{start:.0f} s", size=8)
+        label(right, top+len(visible)*span+12, f"{start+window:.0f} s", size=8, anchor="e")
         cv.create_text(22, h-20, anchor="w", width=w-44, fill=MUTED,
                        text=self.status + "  ·  " + self.source, font=("DejaVu Sans", 9))
 
